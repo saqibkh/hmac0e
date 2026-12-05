@@ -1,0 +1,69 @@
+name: CUDA on simulated H100
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the CUDA tests and runs them on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). It is a functional simulator
+# with no timing model, so it complements real-GPU testing.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "Makefile"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-test:
+    name: CUDA 13.0, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+    - name: Set up the simulated GPU and CUDA toolkit
+      uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+      with:
+        gpu: nvidia/h100
+        cuda-toolkit: "13.0"
+
+    # The simulator runs PTX, not SASS, and needs a shared CUDA runtime, so the
+    # Makefile gets ARCH=compute_90 and nvcc --cudart shared.
+    - name: Build GPU tests
+      run: |
+        make build/compute_90/test_gpu build/compute_90/test_cli ARCH=compute_90 \
+          NVCC="/usr/local/cuda-13.0/bin/nvcc --cudart shared" -j3
+
+    - name: Run GPU tests
+      run: |
+        set -o pipefail
+        timeout 600 vgpu run --counters ./build/compute_90/test_gpu \
+          > gpu.out 2> gpu.err || { rc=$?; echo "test_gpu exit $rc"; cat gpu.out gpu.err; exit 1; }
+        cat gpu.out
+        echo "--- stderr ---"; cat gpu.err
+        grep -qx "92 checks, 0 failures" gpu.out
+        ! grep -E "FAIL|SKIP|skipped" gpu.out
+        ! grep -E "VirtualGPU error|no device" gpu.out gpu.err
+        grep -q "NVIDIA H100" gpu.out
+        test "$(grep -c "^\[vgpu\]\[counters\] _Z13search_kernel" gpu.err)" -eq 23
+
+    - name: Run CLI tests
+      run: |
+        timeout 600 vgpu run --counters ./build/compute_90/test_cli \
+          > cli.out 2> cli.err || { rc=$?; echo "test_cli exit $rc"; cat cli.out cli.err; exit 1; }
+        cat cli.out
+        echo "--- stderr ---"; cat cli.err
+        ! grep -E "FAIL|SKIP|skipped" cli.out
+        ! grep -E "VirtualGPU error|no device" cli.out cli.err
+        grep -qx "152 checks, 0 failures (fixtures: .*)" cli.out
